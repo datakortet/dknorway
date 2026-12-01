@@ -263,3 +263,29 @@ def test_import_refuses_before_migration_0005():
     with mock.patch.object(imp, 'NEEDS_MIGRATION', ('dknorway', '9999_x')):
         with pytest.raises(imp.NotMigrated):
             imp.import_postnummer(ROWS, COORDS)
+
+
+def test_import_forgets_the_old_name_of_a_reused_postnr(oslo_fylke):
+    """A withdrawn postnr that Bring gives to another place is a new
+       place: addresses under the old place must not match it.
+    """
+    trondheim = Kommune.objects.create(kode='5001', navn='TRONDHEIM')
+    PostSted.objects.create(postnummer='7053', poststed='OLDPLACE',
+                            kommune=trondheim, active=False)
+    imp.import_postnummer([('7053', 'NEWPLACE', '5001', 'TRONDHEIM')], {})
+    p = PostSted.objects.get(postnummer='7053')
+    assert p.active and p.poststed == 'NEWPLACE'
+    assert not p.previous_names
+    assert not PostSted.matches('7053', 'Oldplace')
+
+
+def test_import_normalises_previous_names(oslo_fylke):
+    """Names typed in the admin with blanks around '|' are kept tidy.
+    """
+    trondheim = Kommune.objects.create(kode='5001', navn='TRONDHEIM')
+    PostSted.objects.create(postnummer='7053', poststed='CHARLOTTENLUND',
+                            previous_names=' RANHEIM | LADE ',
+                            kommune=trondheim)
+    imp.import_postnummer([('7053', 'NYTT', '5001', 'TRONDHEIM')], {})
+    assert PostSted.objects.get(postnummer='7053').previous_names == \
+        'RANHEIM|LADE|CHARLOTTENLUND'

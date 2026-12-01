@@ -14,6 +14,8 @@ monthly job compares it with the database and
 
 A renamed poststed keeps its old names in ``PostSted.previous_names``, so
 ``PostSted.matches()`` still accepts addresses entered before the rename.
+A withdrawn postnr that comes back for another place starts without
+previous names.
 
 It refuses to import while a kommune number in the file has no Fylke
 row (a county reform needs a dknorway migration first, like 0004).
@@ -80,6 +82,12 @@ class NotMigrated(Exception):
 
 #: the import writes PostSted.previous_names
 NEEDS_MIGRATION = ('dknorway', '0005_poststed_previous_names')
+
+
+def split_names(names):
+    """'A | B|' -> ['A', 'B']
+    """
+    return [n.strip() for n in (names or '').split('|') if n.strip()]
 
 
 def split_line(line):
@@ -242,11 +250,16 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901
         if lat_lng:
             fields['lat'], fields['lng'] = lat_lng
         p = poststeds.get(postnr)
-        if p is not None and p.poststed and p.poststed != sted:
-            previous = [n for n in (p.previous_names or '').split('|') if n]
-            if p.poststed not in previous:
-                previous.append(p.poststed)
-            fields['previous_names'] = '|'.join(previous)[:255]
+        if p is not None and p.poststed != sted:
+            if p.active:
+                previous = split_names(p.previous_names)
+                if p.poststed and p.poststed not in previous:
+                    previous.append(p.poststed)
+                fields['previous_names'] = '|'.join(previous)[:255] or None
+            else:
+                # a withdrawn postnr given to another place: addresses
+                # under the old place must not match the new one
+                fields['previous_names'] = None
         if p is None:
             fields.setdefault('lat', None)
             fields.setdefault('lng', None)
