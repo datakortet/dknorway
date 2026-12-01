@@ -2,8 +2,8 @@
 Import Bring's postnummer register into PostSted and Kommune.
 
 Bring publishes the register as a tab separated text file (postnr,
-poststed, kommunenr, kommune, kategori) in ISO-8859-1.  The monthly job
-compares it with the database and
+poststed, kommunenr, kommune, kategori), in Windows-1252 ("ansi").  The
+monthly job compares it with the database and
 
 - creates new postnumre, updates renamed ones and moves postnumre to
   their (new) kommune,
@@ -12,12 +12,19 @@ compares it with the database and
   active postnumre inactive (they are never renamed in place: a kommune
   number that changed, like Bærum 3024 -> 3201 in 2024, is a new row).
 
-Coordinates come from ``postnummer.csv`` (Erik Bolstad's register, 2018)
-and are only filled in where it has them.
+It refuses to import while a kommune number in the file has no Fylke
+row (a county reform needs a dknorway migration first, like 0004).
 
-Run by hand::
+Coordinates come from ``postnummer.csv`` (Erik Bolstad's register, 2018).
+A postnr it does not have (or has as "ikkje i bruk") keeps the
+coordinates it has; one without any gets the average of the postnumre
+with the same poststed, or else of its kommune.
 
-    python -m dknorway.jobs.monthly.posten_postnrimport --dry-run -v
+Run by hand on the server, with the site settings, e.g.::
+
+    /srv/bin/run-py.sh -m dknorway.jobs.monthly.posten_postnrimport -n -v
+
+(``-n``/``--dry-run`` shows what would change and rolls back.)
 """
 import argparse
 import csv
@@ -34,23 +41,31 @@ django.setup()
 from django.db import transaction  # noqa: E402
 from django_extensions.management.jobs import MonthlyJob  # noqa: E402
 from dkddog import Fido  # noqa: E402
-from dknorway.models import Kommune, PostSted  # noqa: E402
+from dknorway.models import Fylke, Kommune, PostSted  # noqa: E402
 from dknorway import __version__  # noqa: E402
 
 fido = Fido('dknorway.import_postnummer')
 
 CURDIR = os.path.dirname(__file__)
 DATAFILE_URL = 'https://www.bring.no/postnummerregister-ansi.txt'
-ENCODING = 'iso-8859-1'
+ENCODING = 'cp1252'
 COORDINATES_CSV = os.path.join(CURDIR, 'postnummer.csv')
 #: Norway has ~5100 postnumre; fewer than this means a broken download,
 #: which must not mark the rest of the country inactive.
 MIN_ROWS = 4000
 LINE_RE = re.compile(r'\d{4}$')
+STATS = ['created', 'updated', 'deactivated', 'kommuner_created',
+         'kommuner_renamed', 'kommuner_reactivated', 'kommuner_deactivated',
+         'coordinates_estimated']
 
 
 class BadDatafile(Exception):
     """The downloaded file is not Bring's postnummer register.
+    """
+
+
+class MissingFylke(Exception):
+    """A kommune number in the register has no Fylke row.
     """
 
 
@@ -62,12 +77,16 @@ def parse_datafile(txt, min_rows=MIN_ROWS):
     """[(postnr, poststed, kommunenr, kommune), ...] from Bring's file.
     """
     rows = []
-    for lineno, line in enumerate(txt.splitlines(), 1):
+    # only \n ends a line: str.splitlines() would also split on U+0085
+    for lineno, line in enumerate(txt.split('\n'), 1):
+        line = line.rstrip('\r')
         if not line.strip():
             continue
         fields = split_line(line)
         if len(fields) != 5 or not LINE_RE.match(fields[0]) \
-                or not LINE_RE.match(fields[2]):
+                or not LINE_RE.match(fields[2]) \
+                or any(c < ' ' or '\x7f' <= c <= '\x9f'
+                       for f in fields for c in f):
             raise BadDatafile(
                 f'line {lineno} is not postnr, poststed, kommunenr, '
                 f'kommune, kategori: {line[:80]!r}')
@@ -88,16 +107,33 @@ def fetch_datafile(url=DATAFILE_URL, min_rows=MIN_ROWS):
 
 def read_coordinates(path=COORDINATES_CSV):
     """{postnr without leading zeros: (lat, lng)}
+
+       Postnumre the CSV marks as not in use are left out: Bring has
+       given some of them to other places since.
     """
     coordinates = {}
     with open(path, encoding='utf-8', newline='') as fp:
         for row in csv.DictReader(fp):
+            if 'ikkje i bruk' in row['POSTSTAD']:
+                continue
             try:
                 coordinates[row['POSTNR']] = (float(row['LAT']),
                                               float(row['LON']))
             except ValueError:
                 pass
     return coordinates
+
+
+def check_fylker(rows):
+    """Raise MissingFylke unless every kommune number has its Fylke.
+    """
+    missing = sorted({kkode[:2] for _, _, kkode, _ in rows}
+                     - set(Fylke.objects.values_list('nr', flat=True)))
+    if missing:
+        raise MissingFylke(
+            f'no Fylke for kommune numbers starting with {missing}; '
+            'run the dknorway migrations (0004 adds the 2024 fylker) '
+            'before importing')
 
 
 def _save(obj, **fields):
@@ -111,20 +147,47 @@ def _save(obj, **fields):
     return bool(changed)
 
 
-def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901  pylint: disable=too-many-locals
+def _mean(points):
+    return (sum(p[0] for p in points) / len(points),
+            sum(p[1] for p in points) / len(points))
+
+
+def estimate_coordinates(poststeds, stats, say):
+    """Give active postnumre without coordinates the mean of the ones
+       with the same poststed, or else of their kommune.
+    """
+    by_sted, by_kommune = {}, {}
+    for p in poststeds.values():
+        if p.active and p.lat is not None and p.lng is not None:
+            by_sted.setdefault(p.poststed, []).append((p.lat, p.lng))
+            by_kommune.setdefault(p.kommune_id, []).append((p.lat, p.lng))
+    for postnr, p in sorted(poststeds.items()):
+        if not p.active or (p.lat is not None and p.lng is not None):
+            continue
+        near = by_sted.get(p.poststed) or by_kommune.get(p.kommune_id)
+        if near:
+            lat, lng = _mean(near)
+            _save(p, lat=lat, lng=lng)
+            stats['coordinates_estimated'] += 1
+            say('estimated coordinates:', postnr, p.poststed, lat, lng)
+
+
+# pylint: disable-next=too-many-locals,too-many-statements
+def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901
     """Bring PostSted and Kommune up to date with ``rows``.
 
        Returns counts of what changed.
     """
-    stats = dict.fromkeys(['created', 'updated', 'deactivated',
-                           'kommuner_created', 'kommuner_deactivated'], 0)
+    stats = dict.fromkeys(STATS, 0)
 
     def say(*args):
         if verbose:
             print(*args)
 
-    kommuner = {}       # kode -> Kommune (several rows can share a kode)
-    for k in Kommune.objects.order_by('id'):
+    check_fylker(rows)
+
+    kommuner = {}       # kode -> [Kommune], active rows first
+    for k in Kommune.objects.order_by('-active', 'id'):
         kommuner.setdefault(k.kode, []).append(k)
 
     def kommune(kode, navn):
@@ -136,6 +199,7 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901  pylint: 
             # same number, new name (e.g. "HERØY (NORDLAND)")
             k = rows_[0]
             _save(k, navn=navn)
+            stats['kommuner_renamed'] += 1
             say('renamed kommune:', kode, navn)
             return k
         k = Kommune.objects.create(kode=kode, navn=navn)
@@ -144,7 +208,9 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901  pylint: 
         say('new kommune:', kode, navn)
         return k
 
-    poststeds = {p.postnummer: p for p in PostSted.objects.all()}
+    poststeds = {}
+    for p in PostSted.objects.order_by('-active', 'id'):
+        poststeds.setdefault(p.postnummer, p)   # duplicates: keep active
     seen = set()
     for postnr, sted, kkode, knavn in rows:
         seen.add(postnr)
@@ -171,6 +237,8 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901  pylint: 
             stats['deactivated'] += 1
             say('inactive postnr:', postnr, p.poststed)
 
+    estimate_coordinates(poststeds, stats, say)
+
     in_use = set(PostSted.objects.filter(active=True)
                  .values_list('kommune_id', flat=True))
     for rows_ in kommuner.values():
@@ -181,6 +249,8 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901  pylint: 
                 say('inactive kommune:', k.kode, k.navn)
             elif not k.active and k.id in in_use:
                 _save(k, active=True)
+                stats['kommuner_reactivated'] += 1
+                say('reactivated kommune:', k.kode, k.navn)
     return stats
 
 
@@ -195,6 +265,10 @@ def process_new_file(verbose=False, dry_run=False):
     return stats
 
 
+def summary(stats):
+    return ', '.join(f'{k}: {v}' for k, v in stats.items())
+
+
 class Job(MonthlyJob):
     help = "Import postnrs. from bring."
 
@@ -203,13 +277,12 @@ class Job(MonthlyJob):
         fido.info_event('started')
         try:
             stats = process_new_file()
-            fido.service_ok()
-        except Exception:  # pylint: disable=broad-exception-caught
+        except Exception:
             fido.service_critical(traceback.format_exc())
-        else:
-            fido.success_event(
-                'finished', ', '.join(f'{k}: {v}' for k, v in stats.items()))
-            fido.report_duration(time.time() - start)
+            raise
+        fido.service_ok()
+        fido.success_event('finished', summary(stats))
+        fido.report_duration(time.time() - start)
 
 
 def main(args=None):
@@ -224,8 +297,8 @@ def main(args=None):
                    help='show what would change, then roll back')
     args = p.parse_args(args)
     stats = process_new_file(verbose=args.verbose, dry_run=args.dry_run)
-    print(('would change: ' if args.dry_run else 'changed: ') + ', '.join(
-        f'{k}: {v}' for k, v in stats.items()))
+    print(('would change: ' if args.dry_run else 'changed: ')
+          + summary(stats))
     print(f'{time.time() - start:.1f}s')
 
 

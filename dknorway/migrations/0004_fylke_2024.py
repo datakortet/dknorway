@@ -28,10 +28,25 @@ def fylker_2024(apps, schema_editor):
         Fylke.objects.filter(nr=nr).update(active=False, note=note)
 
 
+#: 0003's notes on the 2020 fylker
+NOTES_2020 = {
+    '30': 'Buskerud, Akershus, Østfold',
+    '38': 'Vestfold, Telemark',
+    '54': 'Troms, Finnmark',
+}
+
+
 def fylker_2020(apps, schema_editor):
+    """Make the 2020 fylker the active ones again.
+
+       The 2024 rows are deactivated, not deleted: once the import has
+       run, kommuner (3201 Bærum, ...) need them for Kommune.fylke.
+    """
     Fylke = apps.get_model('dknorway', 'Fylke')
-    Fylke.objects.filter(nr__in=[nr for nr, _, _ in FYLKER_2024]).delete()
-    Fylke.objects.filter(nr__in=SPLIT_2024).update(active=True)
+    Fylke.objects.filter(nr__in=[nr for nr, _, _ in FYLKER_2024]) \
+        .update(active=False)
+    for nr, note in NOTES_2020.items():
+        Fylke.objects.filter(nr=nr).update(active=True, note=note)
 
 
 class Migration(migrations.Migration):
