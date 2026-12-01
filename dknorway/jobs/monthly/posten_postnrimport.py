@@ -1,35 +1,56 @@
 """
-Importer postnr fra postens offisielle URL.
+Import Bring's postnummer register into PostSted and Kommune.
+
+Bring publishes the register as a tab separated text file (postnr,
+poststed, kommunenr, kommune, kategori) in ISO-8859-1.  The monthly job
+compares it with the database and
+
+- creates new postnumre, updates renamed ones and moves postnumre to
+  their (new) kommune,
+- marks postnumre that are no longer in the file inactive, and
+- creates kommuner for new kommune numbers and marks kommuner without
+  active postnumre inactive (they are never renamed in place: a kommune
+  number that changed, like Bærum 3024 -> 3201 in 2024, is a new row).
+
+Coordinates come from ``postnummer.csv`` (Erik Bolstad's register, 2018)
+and are only filled in where it has them.
+
+Run by hand::
+
+    python -m dknorway.jobs.monthly.posten_postnrimport --dry-run -v
 """
-import sys
+import argparse
+import csv
 import os
+import re
+import sys
 import time
 import traceback
-import requests
-import argparse
+
 import django
+import requests
 django.setup()
 
-from django import template  # noqa: E402
+from django.db import transaction  # noqa: E402
 from django_extensions.management.jobs import MonthlyJob  # noqa: E402
-from dk.collections import pset  # noqa: E402
 from dkddog import Fido  # noqa: E402
 from dknorway.models import Kommune, PostSted  # noqa: E402
 from dknorway import __version__  # noqa: E402
-import dknorway  # noqa: E402
 
 fido = Fido('dknorway.import_postnummer')
 
 CURDIR = os.path.dirname(__file__)
-SRCDIR = os.path.dirname(dknorway.__file__)
-DATAFILE_URL = "http://www.bring.no/radgivning/sende-noe/adressetjenester/postnummer/_attachment/615728?_ts=14fd0e1cc58?_download=true"
-DATAFILE_DIR = os.path.join(SRCDIR, 'data')
-DATAFILE = os.path.join(DATAFILE_DIR, 'postnrdata.txt')
-ENCODING = 'utf-8'
+DATAFILE_URL = 'https://www.bring.no/postnummerregister-ansi.txt'
+ENCODING = 'iso-8859-1'
+COORDINATES_CSV = os.path.join(CURDIR, 'postnummer.csv')
+#: Norway has ~5100 postnumre; fewer than this means a broken download,
+#: which must not mark the rest of the country inactive.
+MIN_ROWS = 4000
+LINE_RE = re.compile(r'\d{4}$')
 
 
-class NoData(Exception):
-    """No data to process.
+class BadDatafile(Exception):
+    """The downloaded file is not Bring's postnummer register.
     """
 
 
@@ -37,197 +58,157 @@ def split_line(line):
     return [item.strip() for item in line.split('\t')]
 
 
-def datafile_exists():
-    if not os.path.exists(DATAFILE_DIR):
-        os.mkdir(DATAFILE_DIR)
-    return os.path.exists(DATAFILE)
-    
-
-def write_datafile(txt):
-    datafile_exists()
-    with open(DATAFILE, 'wb') as fp:
-        fp.write(txt.encode(ENCODING))
-
-
-def read_datafile():
-    datafile_exists()
-    with open(DATAFILE, 'rb') as fp:
-        return fp.read().decode(ENCODING)    
-
-
-def has_datafile_changed(txt):
-    if not datafile_exists():
-        # write_datafile(txt)
-        return True
-
-    previous = read_datafile()
-    changed = previous != txt
-    # if changed:
-    #    write_datafile(txt)
-    return changed
-
-
-def fetch_datafile(args):
-    """Download data file.
+def parse_datafile(txt, min_rows=MIN_ROWS):
+    """[(postnr, poststed, kommunenr, kommune), ...] from Bring's file.
     """
-    r = requests.get(DATAFILE_URL)
-    txt = r.text
-    if args.force or has_datafile_changed(txt):
-        lines = txt.splitlines()  # r.text is unicode
-        for line in lines:
-            postnr, sted, kkode, knavn, _ = split_line(line)
-            yield postnr, sted, kkode, knavn
-
-        write_datafile(txt)
-    elif args.verbose:
-        fido.info_event(
-            "Finished fetching datafile",
-            "Data has not changed since last run."
-        )
-        print("data has not changed since last run (use --force to override)")
-        raise NoData()
-
-
-def create_postnrcache_py(postnr):
-    postnrs = [int(p) for p in sorted(set(postnr))]
-    with open(os.path.join(CURDIR, 'postnrcache.pytempl')) as fp:
-        t = template.Template(fp.read().decode('u8'))
-
-    with open(os.path.join(SRCDIR, 'postnrcache.py'), 'w') as fp:
-        fp.write(str(t.render(template.Context(locals()))).encode('u8'))
+    rows = []
+    for lineno, line in enumerate(txt.splitlines(), 1):
+        if not line.strip():
+            continue
+        fields = split_line(line)
+        if len(fields) != 5 or not LINE_RE.match(fields[0]) \
+                or not LINE_RE.match(fields[2]):
+            raise BadDatafile(
+                f'line {lineno} is not postnr, poststed, kommunenr, '
+                f'kommune, kategori: {line[:80]!r}')
+        rows.append(tuple(fields[:4]))
+    if len(rows) < min_rows:
+        raise BadDatafile(f'only {len(rows)} postnumre (expected at least '
+                          f'{min_rows}); not importing')
+    return rows
 
 
-def mark_inactive(args, poststeds):
-    for p in poststeds:
-        if args.verbose:
-            print("marking as inactive:", p.postnummer)
-        p.active = False
-        p.save()
+def fetch_datafile(url=DATAFILE_URL, min_rows=MIN_ROWS):
+    """Download and parse Bring's register.
+    """
+    r = requests.get(url, timeout=60)
+    r.raise_for_status()
+    return parse_datafile(r.content.decode(ENCODING), min_rows=min_rows)
 
 
-def add_and_update_poststeds(args, lines, postnr_poststed, knr_kommune):  # noqa: C901
-    def get_coordinates(csvfile):
-        import csv
-        coordinates = {}
-        with open(csvfile) as csv_file:
-            csv_reader = csv.reader(csv_file)
-            for row in csv_reader:
-                coordinates[row[0]] = (row[9], row[10])
-        return coordinates
-    
-    coordinates = get_coordinates(os.path.join(CURDIR, 'postnummer.csv'))
-    
-    def get_kommune(kode, navn):
-        if kode not in knr_kommune:
-            if args.verbose:
-                print("new kommune:", kode, navn)
-            knr_kommune[kode] = Kommune.objects.create(kode=kode, navn=navn)
-        return knr_kommune[kode]
-    
-    for postnr, sted, kkode, knavn in lines:
-        print(postnr, sted, kkode, knavn, postnr in postnr_poststed)
-        if postnr in postnr_poststed:  # update existing poststed
-            p = postnr_poststed[postnr]
-            lat, lon = coordinates[postnr.encode('u8').lstrip('0')]
-            print(lat,lon)
-            
-            if not p.active:
-                p.delete()
-                postnr_poststed[postnr] = PostSted.objects.create(
-                    postnummer=postnr,
-                    poststed=sted,
-                    kommune=get_kommune(kode=kkode, navn=knavn),
-                    lat=lat,
-                    lng=lon,
-                    
-                )
-                continue
-            
-            if lat != p.lat:
-                p.lat = lat
-                p.lng = lon
-                p.save()
-                if args.verbose:
-                    print("updated poststed:", postnr, sted)
-                
-
-            if sted != p.poststed:
-                p.poststed = sted
-                p.save()
-                if args.verbose:
-                    print("updated poststed:", postnr, sted)
-
-            if not p.kommune:
-                p.kommune = get_kommune(kode=kkode, navn=knavn)
-                p.save()
-                if args.verbose:
-                    print("poststed was missing kommune:", p)
-                
-            if kkode != p.kommune.kode  or knavn != p.kommune.navn:
-                p.kommune.kode = kkode
-                p.kommune.navn = knavn
-                p.kommune.save()
-                if args.verbose:
-                    print("updated kommune:", postnr, sted, knavn)
-        
-        else:  # new poststed
-            postnr_poststed[postnr] = PostSted.objects.create(
-                postnummer=postnr,
-                poststed=sted,
-                kommune=get_kommune(kode=kkode, navn=knavn),
-                lat=lat,
-                lng=lon,
-            )
-            if args.verbose:
-                print("created new poststed:", postnr, sted, kkode, knavn)
+def read_coordinates(path=COORDINATES_CSV):
+    """{postnr without leading zeros: (lat, lng)}
+    """
+    coordinates = {}
+    with open(path, encoding='utf-8', newline='') as fp:
+        for row in csv.DictReader(fp):
+            try:
+                coordinates[row['POSTNR']] = (float(row['LAT']),
+                                              float(row['LON']))
+            except ValueError:
+                pass
+    return coordinates
 
 
-def process_new_file(args):
-    try:
-        lines = list(fetch_datafile(args))
-        current_poststed = PostSted.objects.all()
-        current_kommune = Kommune.objects.filter(active=True)
-        current_postnr = {p.postnummer for p in current_poststed if p.active}
-        new_postnrs = {line[0] for line in lines}
+def _save(obj, **fields):
+    """Set the fields that differ and save; True if anything changed.
+    """
+    changed = [k for k, v in fields.items() if getattr(obj, k) != v]
+    for k in changed:
+        setattr(obj, k, fields[k])
+    if changed:
+        obj.save(update_fields=changed)
+    return bool(changed)
 
-        inactive_postnr = current_postnr - new_postnrs
-        postnr_poststed = {p.postnummer: p for p in current_poststed}
-        inactive_poststed = [postnr_poststed[postnr] for postnr in sorted(inactive_postnr)]
-        mark_inactive(args, inactive_poststed)
-        for p in inactive_poststed:
-            del postnr_poststed[p.postnummer]
-        
-        add_and_update_poststeds(
-            args, 
-            lines, 
-            postnr_poststed,                        # will be updated
-            {k.kode: k for k in current_kommune}
-        )
-        create_postnrcache_py(PostSted.objects.filter(active=True).values_list('postnummer', flat=True))
-        fido.info_event(
-            "Finished processing file",
-        )
-        
-    except NoData:
-        pass
+
+def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901  pylint: disable=too-many-locals
+    """Bring PostSted and Kommune up to date with ``rows``.
+
+       Returns counts of what changed.
+    """
+    stats = dict.fromkeys(['created', 'updated', 'deactivated',
+                           'kommuner_created', 'kommuner_deactivated'], 0)
+
+    def say(*args):
+        if verbose:
+            print(*args)
+
+    kommuner = {}       # kode -> Kommune (several rows can share a kode)
+    for k in Kommune.objects.order_by('id'):
+        kommuner.setdefault(k.kode, []).append(k)
+
+    def kommune(kode, navn):
+        rows_ = kommuner.get(kode, [])
+        for k in rows_:
+            if k.navn == navn:
+                return k
+        if rows_:
+            # same number, new name (e.g. "HERØY (NORDLAND)")
+            k = rows_[0]
+            _save(k, navn=navn)
+            say('renamed kommune:', kode, navn)
+            return k
+        k = Kommune.objects.create(kode=kode, navn=navn)
+        kommuner[kode] = [k]
+        stats['kommuner_created'] += 1
+        say('new kommune:', kode, navn)
+        return k
+
+    poststeds = {p.postnummer: p for p in PostSted.objects.all()}
+    seen = set()
+    for postnr, sted, kkode, knavn in rows:
+        seen.add(postnr)
+        k = kommune(kkode, knavn)
+        fields = {'poststed': sted, 'kommune_id': k.id, 'active': True}
+        lat_lng = coordinates.get(postnr.lstrip('0'))
+        if lat_lng:
+            fields['lat'], fields['lng'] = lat_lng
+        p = poststeds.get(postnr)
+        if p is None:
+            fields.setdefault('lat', None)
+            fields.setdefault('lng', None)
+            poststeds[postnr] = PostSted.objects.create(
+                postnummer=postnr, **fields)
+            stats['created'] += 1
+            say('new postnr:', postnr, sted, kkode, knavn)
+        elif _save(p, **fields):
+            stats['updated'] += 1
+            say('updated postnr:', postnr, sted, kkode, knavn)
+
+    for postnr, p in sorted(poststeds.items()):
+        if postnr not in seen and p.active:
+            _save(p, active=False)
+            stats['deactivated'] += 1
+            say('inactive postnr:', postnr, p.poststed)
+
+    in_use = set(PostSted.objects.filter(active=True)
+                 .values_list('kommune_id', flat=True))
+    for rows_ in kommuner.values():
+        for k in rows_:
+            if k.active and k.id not in in_use:
+                _save(k, active=False)
+                stats['kommuner_deactivated'] += 1
+                say('inactive kommune:', k.kode, k.navn)
+            elif not k.active and k.id in in_use:
+                _save(k, active=True)
+    return stats
+
+
+def process_new_file(verbose=False, dry_run=False):
+    """Fetch the register and import it (rolled back if ``dry_run``).
+    """
+    rows = fetch_datafile()
+    with transaction.atomic():
+        stats = import_postnummer(rows, read_coordinates(), verbose=verbose)
+        if dry_run:
+            transaction.set_rollback(True)
+    return stats
 
 
 class Job(MonthlyJob):
     help = "Import postnrs. from bring."
-    
-    def execute(self):      # you shouldn't need to change this method
+
+    def execute(self):
         start = time.time()
         fido.info_event('started')
-        
-        args = pset(verbose=0, force=1)
-        
         try:
-            process_new_file(args)
+            stats = process_new_file()
             fido.service_ok()
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught
             fido.service_critical(traceback.format_exc())
         else:
-            fido.success_event('finished')
+            fido.success_event(
+                'finished', ', '.join(f'{k}: {v}' for k, v in stats.items()))
             fido.report_duration(time.time() - start)
 
 
@@ -235,16 +216,17 @@ def main(args=None):
     start = time.time()
     args = args or sys.argv[1:]
     p = argparse.ArgumentParser()
-    p.add_argument('--version', action='version', version='%(prog)s ' + __version__)
-    p.add_argument('--verbose', '-v', action='store_true', help='verbose output')
-    p.add_argument('--force', '-f', action='store_true', help='force processing')
-
+    p.add_argument('--version', action='version',
+                   version='%(prog)s ' + __version__)
+    p.add_argument('--verbose', '-v', action='store_true',
+                   help='list every change')
+    p.add_argument('--dry-run', '-n', action='store_true',
+                   help='show what would change, then roll back')
     args = p.parse_args(args)
-    if args.verbose:
-        print("starting insert..")
-    process_new_file(args)
-    if args.verbose:
-        print("finished:", time.time() - start)
+    stats = process_new_file(verbose=args.verbose, dry_run=args.dry_run)
+    print(('would change: ' if args.dry_run else 'changed: ') + ', '.join(
+        f'{k}: {v}' for k, v in stats.items()))
+    print(f'{time.time() - start:.1f}s')
 
 
 if __name__ == "__main__":
