@@ -12,6 +12,9 @@ monthly job compares it with the database and
   active postnumre inactive (they are never renamed in place: a kommune
   number that changed, like Bærum 3024 -> 3201 in 2024, is a new row).
 
+A renamed poststed keeps its old names in ``PostSted.previous_names``, so
+``PostSted.matches()`` still accepts addresses entered before the rename.
+
 It refuses to import while a kommune number in the file has no Fylke
 row (a county reform needs a dknorway migration first, like 0004).
 
@@ -38,7 +41,8 @@ import django
 import requests
 django.setup()
 
-from django.db import transaction  # noqa: E402
+from django.db import connection, transaction  # noqa: E402
+from django.db.migrations.recorder import MigrationRecorder  # noqa: E402
 from django_extensions.management.jobs import MonthlyJob  # noqa: E402
 from dkddog import Fido  # noqa: E402
 from dknorway.models import Fylke, Kommune, PostSted  # noqa: E402
@@ -67,6 +71,15 @@ class BadDatafile(Exception):
 class MissingFylke(Exception):
     """A kommune number in the register has no Fylke row.
     """
+
+
+class NotMigrated(Exception):
+    """The dknorway migrations this import needs are not applied.
+    """
+
+
+#: the import writes PostSted.previous_names
+NEEDS_MIGRATION = ('dknorway', '0005_poststed_previous_names')
 
 
 def split_line(line):
@@ -122,6 +135,14 @@ def read_coordinates(path=COORDINATES_CSV):
             except ValueError:
                 pass
     return coordinates
+
+
+def check_migrated():
+    """Raise NotMigrated unless NEEDS_MIGRATION is applied.
+    """
+    if NEEDS_MIGRATION not in             MigrationRecorder(connection).applied_migrations():
+        raise NotMigrated(f'run the dknorway migrations ({NEEDS_MIGRATION[1]}'
+                          ' is not applied) before importing')
 
 
 def check_fylker(rows):
@@ -184,6 +205,7 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901
         if verbose:
             print(*args)
 
+    check_migrated()
     check_fylker(rows)
 
     kommuner = {}       # kode -> [Kommune], active rows first
@@ -220,6 +242,11 @@ def import_postnummer(rows, coordinates, verbose=False):  # noqa: C901
         if lat_lng:
             fields['lat'], fields['lng'] = lat_lng
         p = poststeds.get(postnr)
+        if p is not None and p.poststed and p.poststed != sted:
+            previous = [n for n in (p.previous_names or '').split('|') if n]
+            if p.poststed not in previous:
+                previous.append(p.poststed)
+            fields['previous_names'] = '|'.join(previous)[:255]
         if p is None:
             fields.setdefault('lat', None)
             fields.setdefault('lng', None)

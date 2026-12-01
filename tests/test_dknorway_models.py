@@ -40,3 +40,16 @@ def test_model_save(db):
 
     with pytest.raises(Fylke.DoesNotExist):
         Fylke.for_postnr('12345')
+
+
+def test_poststed_matches_current_and_previous_names(db):
+    PostSted.objects.create(postnummer='7053', poststed='CHARLOTTENLUND',
+                            previous_names='RANHEIM')
+    PostSted.objects.create(postnummer='0001', poststed='OSLO')
+    assert PostSted.matches('7053', 'Charlottenlund')
+    assert PostSted.matches('7053', ' ranheim ')
+    assert not PostSted.matches('7053', 'Trondheim')
+    assert not PostSted.matches('7053', '')
+    assert not PostSted.matches('7053', None)
+    assert PostSted.matches('0001', 'Oslo')
+    assert not PostSted.matches('9999', 'Oslo')

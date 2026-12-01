@@ -239,3 +239,27 @@ def test_fylker_2024_reverse_keeps_the_rows():
     mig.fylker_2024(django_apps, None)
     assert Fylke.objects.get(nr='32').active
     assert not Fylke.objects.get(nr='30').active
+
+
+def test_import_remembers_previous_place_names(oslo_fylke):
+    """A renamed poststed keeps its old name(s), so addresses entered
+       under the old name still match (BFP's card check).
+    """
+    trondheim = Kommune.objects.create(kode='5001', navn='TRONDHEIM')
+    PostSted.objects.create(postnummer='7053', poststed='RANHEIM',
+                            kommune=trondheim)
+    imp.import_postnummer([('7053', 'CHARLOTTENLUND', '5001', 'TRONDHEIM')],
+                          {})
+    p = PostSted.objects.get(postnummer='7053')
+    assert p.poststed == 'CHARLOTTENLUND'
+    assert p.previous_names == 'RANHEIM'
+    imp.import_postnummer([('7053', 'LADE', '5001', 'TRONDHEIM')], {})
+    assert PostSted.objects.get(postnummer='7053').previous_names == \
+        'RANHEIM|CHARLOTTENLUND'
+
+
+@pytest.mark.django_db
+def test_import_refuses_before_migration_0005():
+    with mock.patch.object(imp, 'NEEDS_MIGRATION', ('dknorway', '9999_x')):
+        with pytest.raises(imp.NotMigrated):
+            imp.import_postnummer(ROWS, COORDS)

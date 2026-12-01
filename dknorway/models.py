@@ -67,9 +67,29 @@ class PostSted(models.Model):
     lng = models.FloatField(null=True, blank=True)
     active = models.BooleanField(default=True)
     note = models.CharField(max_length=255, null=True, blank=True)
+    #: earlier names of the poststed, '|'-separated (kept by the import)
+    previous_names = models.CharField(max_length=255, null=True, blank=True)
 
     def __str__(self):
         return f'{self.postnummer} {self.poststed}'
+
+    def names(self):
+        """The current and previous names, upper case.
+        """
+        previous = (self.previous_names or '').split('|')
+        return {n.upper() for n in [self.poststed, *previous] if n}
+
+    @staticmethod
+    def matches(nr, sted):
+        """Is ``sted`` the name, or a previous name, of postnr ``nr``?
+
+           Addresses entered before Bring renamed a poststed (e.g. 7053
+           RANHEIM -> CHARLOTTENLUND) still match.
+        """
+        sted = (sted or '').strip().upper()
+        return bool(sted) and any(
+            sted in p.names()
+            for p in PostSted.objects.filter(postnummer=nr))
 
     @staticmethod
     def get(nr):
