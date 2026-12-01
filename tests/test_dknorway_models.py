@@ -53,3 +53,10 @@ def test_poststed_matches_current_and_previous_names(db):
     assert not PostSted.matches('7053', None)
     assert PostSted.matches('0001', 'Oslo')
     assert not PostSted.matches('9999', 'Oslo')
+
+
+def test_poststed_names_ignore_blanks_around_the_separator(db):
+    PostSted.objects.create(postnummer='7053', poststed='CHARLOTTENLUND',
+                            previous_names='RANHEIM | LADE')
+    assert PostSted.matches('7053', 'Ranheim')
+    assert PostSted.matches('7053', 'lade')

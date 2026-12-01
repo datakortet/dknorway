@@ -77,7 +77,8 @@ class PostSted(models.Model):
         """The current and previous names, upper case.
         """
         previous = (self.previous_names or '').split('|')
-        return {n.upper() for n in [self.poststed, *previous] if n}
+        return {n.strip().upper() for n in [self.poststed, *previous]
+                if n and n.strip()}
 
     @staticmethod
     def matches(nr, sted):
