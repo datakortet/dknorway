@@ -1,4 +1,4 @@
-Django==5.2.19
+Django==5.2.20
 django-extensions==4.1
 pytest-django==4.14.0
 requests==2.34.2
